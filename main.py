@@ -1,9 +1,14 @@
+import asyncio
 import json
 import os
+import secrets
+import time
 import traceback
+from collections import defaultdict
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, Response
+from twilio.request_validator import RequestValidator
 import uvicorn
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
@@ -25,7 +30,36 @@ from agent import run_agent
 
 load_dotenv()
 
-app = FastAPI(title="GoQuick AI Voice Receptionist")
+app = FastAPI(title="GoQuick AI Voice Receptionist", docs_url=None, redoc_url=None)
+
+TEST_ACCESS_TOKEN = os.getenv("TEST_ACCESS_TOKEN", "").strip()
+TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
+MAX_CALL_DURATION_SECONDS = int(os.getenv("MAX_CALL_DURATION_SECONDS", "600"))
+STRICT_TWILIO_VALIDATION = os.getenv("STRICT_TWILIO_VALIDATION", "true").lower() == "true"
+
+# In-memory rate limiter (প্রতি IP প্রতি মিনিটে সর্বোচ্চ ৫টি রিকোয়েস্ট)
+_ip_request_log: dict[str, list[float]] = defaultdict(list)
+RATE_LIMIT_MAX_CALLS = 5
+RATE_LIMIT_WINDOW_SECONDS = 60
+
+
+def _is_rate_limited(client_ip: str) -> bool:
+    now = time.time()
+    timestamps = [
+        t for t in _ip_request_log[client_ip] if now - t < RATE_LIMIT_WINDOW_SECONDS
+    ]
+    if len(timestamps) >= RATE_LIMIT_MAX_CALLS:
+        _ip_request_log[client_ip] = timestamps
+        return True
+    timestamps.append(now)
+    _ip_request_log[client_ip] = timestamps
+    return False
+
+
+def _verify_test_token(token: str) -> bool:
+    if not TEST_ACCESS_TOKEN:
+        return False
+    return secrets.compare_digest(token or "", TEST_ACCESS_TOKEN)
 
 
 def _create_fast_vad() -> SileroVADAnalyzer:
@@ -66,7 +100,13 @@ async def root():
 
 
 @app.get("/test", response_class=HTMLResponse)
-async def browser_test_page():
+async def browser_test_page(token: str = Query(default="")):
+    if not _verify_test_token(token):
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: Valid ?token= parameter is required to access test console.",
+        )
+
     return """
 <!DOCTYPE html>
 <html>
@@ -80,7 +120,7 @@ async def browser_test_page():
   </style>
 </head>
 <body>
-  <h2>GoQuick AI Voice Receptionist - Local Test</h2>
+  <h2>GoQuick AI Voice Receptionist - Protected Test Console</h2>
   <button id="startBtn">Start Call</button>
   <button id="stopBtn" disabled>End Call</button>
   <div id="status">Status: Ready</div>
@@ -183,8 +223,10 @@ async def browser_test_page():
       audioCtx = new (window.AudioContext || window.webkitAudioContext)();
       await audioCtx.resume();
 
+      const params = new URLSearchParams(window.location.search);
+      const token = params.get("token") || "";
       const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-      ws = new WebSocket(`${protocol}//${location.host}/ws-local`);
+      ws = new WebSocket(`${protocol}//${location.host}/ws-local?token=${encodeURIComponent(token)}`);
       ws.binaryType = "arraybuffer";
 
       ws.onopen = async () => {
@@ -287,8 +329,21 @@ async def browser_test_page():
 
 
 @app.websocket("/ws-local")
-async def local_websocket_endpoint(websocket: WebSocket):
-    """ব্রাউজার টেস্টের জন্য WebSocket।"""
+async def local_websocket_endpoint(websocket: WebSocket, token: str = Query(default="")):
+    """টোকেন ও রেট-লিমিট প্রটেক্টেড ব্রাউজার টেস্ট WebSocket।"""
+    client_ip = (
+        websocket.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        or (websocket.client.host if websocket.client else "unknown")
+    )
+
+    if not _verify_test_token(token):
+        await websocket.close(code=1008, reason="Unauthorized")
+        return
+
+    if _is_rate_limited(client_ip):
+        await websocket.close(code=1008, reason="Rate limit exceeded")
+        return
+
     await websocket.accept()
     try:
         transport = FastAPIWebsocketTransport(
@@ -301,9 +356,15 @@ async def local_websocket_endpoint(websocket: WebSocket):
                 serializer=LocalPcmSerializer(),
             ),
         )
-        await run_agent(transport)
-    except WebSocketDisconnect:
-        pass
+        await asyncio.wait_for(
+            run_agent(transport, max_duration_seconds=MAX_CALL_DURATION_SECONDS),
+            timeout=MAX_CALL_DURATION_SECONDS + 10,
+        )
+    except (WebSocketDisconnect, asyncio.TimeoutError):
+        try:
+            await websocket.close()
+        except Exception:
+            pass
     except Exception:
         print("ERROR in /ws-local:")
         traceback.print_exc()
@@ -315,7 +376,20 @@ async def local_websocket_endpoint(websocket: WebSocket):
 
 @app.post("/incoming-call")
 async def incoming_call(request: Request):
-    """ফোন কল এলে Twilio-কে WebSocket stream-এ কানেক্ট করার নির্দেশ দেয়।"""
+    """Twilio Signature যাচাই করে ফোন কলকে WebSocket stream-এ কানেক্ট করে।"""
+    if STRICT_TWILIO_VALIDATION and TWILIO_AUTH_TOKEN:
+        validator = RequestValidator(TWILIO_AUTH_TOKEN)
+        signature = request.headers.get("X-Twilio-Signature", "")
+        form_data = await request.form()
+        params = dict(form_data)
+
+        proto = request.headers.get("x-forwarded-proto", "https")
+        host = request.headers.get("x-forwarded-host") or request.headers.get("host", "")
+        full_url = f"{proto}://{host}{request.url.path}"
+
+        if not validator.validate(full_url, params, signature):
+            raise HTTPException(status_code=403, detail="Invalid Twilio signature")
+
     host = (
         request.headers.get("x-forwarded-host")
         or request.headers.get("host")
@@ -339,21 +413,31 @@ async def websocket_endpoint(websocket: WebSocket):
 
     stream_sid = None
     call_sid = None
+    account_sid = None
+    expected_account_sid = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
 
     try:
-        for _ in range(2):
-            msg = await websocket.receive_json()
+        for _ in range(3):
+            msg = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
             if msg.get("event") == "start":
                 start_data = msg.get("start", {})
                 stream_sid = start_data.get("streamSid")
                 call_sid = start_data.get("callSid")
+                account_sid = start_data.get("accountSid")
                 break
     except Exception:
-        pass
+        await websocket.close(code=1008, reason="Invalid Twilio stream handshake")
+        return
+
+    if not stream_sid or (
+        expected_account_sid and account_sid and account_sid != expected_account_sid
+    ):
+        await websocket.close(code=1008, reason="Unauthorized Twilio stream")
+        return
 
     try:
         serializer = TwilioFrameSerializer(
-            stream_sid=stream_sid or "",
+            stream_sid=stream_sid,
             call_sid=call_sid,
             params=TwilioFrameSerializer.InputParams(
                 auto_hang_up=False,
@@ -371,9 +455,15 @@ async def websocket_endpoint(websocket: WebSocket):
             ),
         )
 
-        await run_agent(transport)
-    except WebSocketDisconnect:
-        pass
+        await asyncio.wait_for(
+            run_agent(transport, max_duration_seconds=MAX_CALL_DURATION_SECONDS),
+            timeout=MAX_CALL_DURATION_SECONDS + 10,
+        )
+    except (WebSocketDisconnect, asyncio.TimeoutError):
+        try:
+            await websocket.close()
+        except Exception:
+            pass
     except Exception:
         print("ERROR in /ws:")
         traceback.print_exc()

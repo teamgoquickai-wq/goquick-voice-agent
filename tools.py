@@ -23,6 +23,14 @@ SHEET_TAB = os.getenv("GOOGLE_SHEET_TAB", "Sheet1").strip()
 SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
 
+def _sanitize_cell(value: str, max_len: int = 250) -> str:
+    """Google Sheet-এ ফর্মুলা ইনজেকশন (=, +, -, @) ও অতিরিক্ত লম্বা স্প্যাম টেক্সট প্রতিরোধ করে।"""
+    cleaned = re.sub(r"[\r\n\t]+", " ", (value or "").strip())[:max_len]
+    if cleaned.startswith(("=", "+", "-", "@")):
+        cleaned = "'" + cleaned
+    return cleaned
+
+
 def _get_google_credentials(scopes):
     """ক্লাউডে GOOGLE_CREDENTIALS_JSON থাকলে সেটি, নাহলে লোকাল credentials.json ব্যবহার করে।"""
     creds_json_str = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
@@ -98,8 +106,24 @@ def _book_meeting_sync(
     attendee_contact: str = "",
     description: str = "",
 ) -> str:
+    if not attendee_name.strip() or not attendee_contact.strip():
+        return "Cannot book meeting: Caller's full name and contact (phone or email) are strictly required."
+
+    # কন্টাক্টে অন্তত ৭টি ডিজিট অথবা বৈধ ইমেইল আছে কি না যাচাই
+    digits_count = len(re.findall(r"\d", attendee_contact))
+    has_email = "@" in attendee_contact and "." in attendee_contact
+    if digits_count < 7 and not has_email:
+        return "Cannot book meeting: Please collect a valid phone number or email address first."
+
+    duration_minutes = max(15, min(int(duration_minutes), 120))
+
     service = _get_calendar_service()
     start_dt = _parse_iso_in_tz(start_iso)
+    now_dt = datetime.now(ZoneInfo(TIMEZONE_NAME))
+
+    if start_dt < now_dt - timedelta(minutes=5):
+        return "Cannot book meeting in the past. Please choose a future date and time."
+
     end_dt = start_dt + timedelta(minutes=duration_minutes)
 
     conflict_check = (
@@ -118,14 +142,17 @@ def _book_meeting_sync(
             f"({TIMEZONE_NAME}) is already booked. Please ask for another time."
         )
 
-    details_lines = [description] if description else []
-    if attendee_name:
-        details_lines.append(f"Caller Name: {attendee_name}")
-    if attendee_contact:
-        details_lines.append(f"Contact: {attendee_contact}")
+    safe_summary = _sanitize_cell(summary, 120)
+    safe_name = _sanitize_cell(attendee_name, 100)
+    safe_contact = _sanitize_cell(attendee_contact, 120)
+    safe_desc = _sanitize_cell(description, 400)
+
+    details_lines = [safe_desc] if safe_desc else []
+    details_lines.append(f"Caller Name: {safe_name}")
+    details_lines.append(f"Contact: {safe_contact}")
 
     event_body = {
-        "summary": summary,
+        "summary": safe_summary,
         "description": "\n".join(details_lines),
         "start": {
             "dateTime": start_dt.isoformat(),
@@ -146,7 +173,7 @@ def _book_meeting_sync(
     try:
         email_val = ""
         phone_val = ""
-        for part in (attendee_contact or "").split("/"):
+        for part in safe_contact.split("/"):
             p = part.strip()
             if "@" in p:
                 email_val = p
@@ -154,18 +181,18 @@ def _book_meeting_sync(
                 phone_val = (phone_val + " / " + p).strip(" /")
 
         _append_lead_sync(
-            name=attendee_name or summary,
+            name=safe_name,
             email=email_val,
-            phone=phone_val or attendee_contact,
+            phone=phone_val or safe_contact,
             preferred_datetime=start_dt.strftime("%Y-%m-%d %I:%M %p %Z"),
-            notes=description or summary,
+            notes=safe_desc or safe_summary,
         )
     except Exception:
         pass
 
     event_link = created_event.get("htmlLink", "")
     return (
-        f"Meeting booked successfully! Title: '{summary}', "
+        f"Meeting booked successfully! Title: '{safe_summary}', "
         f"Time: {start_dt.strftime('%Y-%m-%d %I:%M %p')} - "
         f"{end_dt.strftime('%I:%M %p')} ({TIMEZONE_NAME}). Link: {event_link}"
     )
@@ -194,7 +221,7 @@ async def check_availability(params: FunctionCallParams) -> None:
 async def book_meeting(params: FunctionCallParams) -> None:
     """Google Calendar-এ নতুন মিটিং বুক করে।"""
     args = params.arguments or {}
-    summary = args.get("summary", "Discovery Call")
+    summary = args.get("summary", "Roof Inspection")
     start_iso = args.get("start_iso", "")
     duration_minutes = int(args.get("duration_minutes") or 30)
     attendee_name = args.get("attendee_name", "")
@@ -284,13 +311,24 @@ def _append_lead_sync(
     preferred_datetime: str = "",
     notes: str = "",
 ) -> str:
-    """কাস্টমারের তথ্য Google Sheet-এ নতুন রো হিসেবে যোগ করে।"""
+    """কাস্টমারের তথ্য স্যানিটাইজ করে Google Sheet-এ নতুন রো হিসেবে যোগ করে।"""
     if not SHEET_ID:
         return "Error: GOOGLE_SHEET_ID is not configured."
 
+    safe_name = _sanitize_cell(name, 100)
+    if len(safe_name) < 2:
+        return "Error saving lead: valid customer name is required."
+
     service = _get_sheets_service()
     timestamp = datetime.now(ZoneInfo(TIMEZONE_NAME)).strftime("%Y-%m-%d %I:%M %p %Z")
-    row = [[timestamp, name, email, phone, preferred_datetime, notes]]
+    row = [[
+        timestamp,
+        safe_name,
+        _sanitize_cell(email, 120),
+        _sanitize_cell(phone, 60),
+        _sanitize_cell(preferred_datetime, 100),
+        _sanitize_cell(notes, 400),
+    ]]
 
     service.spreadsheets().values().append(
         spreadsheetId=SHEET_ID,
@@ -300,7 +338,7 @@ def _append_lead_sync(
         body={"values": row},
     ).execute()
 
-    return f"Saved lead for {name} to Google Sheet successfully."
+    return f"Saved lead for {safe_name} to Google Sheet successfully."
 
 
 async def save_lead_to_sheet(params: FunctionCallParams) -> None:

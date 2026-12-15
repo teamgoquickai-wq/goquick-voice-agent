@@ -80,3 +80,5 @@ uvicorn==0.55.0
 websockets==17.4
 win32_setctime==1.2.1
 yarl==1.25.1
+python-multipart
+twilio
