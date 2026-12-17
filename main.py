@@ -377,7 +377,12 @@ async def local_websocket_endpoint(websocket: WebSocket, token: str = Query(defa
             ),
         )
         await asyncio.wait_for(
-            run_agent(transport, max_duration_seconds=MAX_CALL_DURATION_SECONDS),
+            run_agent(
+                transport,
+                max_duration_seconds=MAX_CALL_DURATION_SECONDS,
+                caller_phone="Browser Test",
+                call_recording="Browser Test (No Twilio Recording)",
+            ),
             timeout=MAX_CALL_DURATION_SECONDS + 10,
         )
     except (WebSocketDisconnect, asyncio.TimeoutError):
@@ -431,7 +436,9 @@ async def incoming_call(request: Request):
     twiml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Connect>
-        <Stream url="{wss_url}" />
+        <Stream url="{wss_url}">
+            <Parameter name="caller_phone" value="{caller_number}" />
+        </Stream>
     </Connect>
 </Response>"""
     return Response(content=twiml, media_type="application/xml")
@@ -445,6 +452,7 @@ async def websocket_endpoint(websocket: WebSocket):
     stream_sid = None
     call_sid = None
     account_sid = None
+    caller_phone = ""
     expected_account_sid = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
 
     try:
@@ -455,6 +463,8 @@ async def websocket_endpoint(websocket: WebSocket):
                 stream_sid = start_data.get("streamSid")
                 call_sid = start_data.get("callSid")
                 account_sid = start_data.get("accountSid")
+                custom_params = start_data.get("customParameters") or {}
+                caller_phone = str(custom_params.get("caller_phone", "")).strip()
                 break
     except Exception:
         await websocket.close(code=1008, reason="Invalid Twilio stream handshake")
@@ -486,8 +496,17 @@ async def websocket_endpoint(websocket: WebSocket):
             ),
         )
 
+        recording_ref = (
+            f"Twilio CallSid: {call_sid}" if call_sid else "Twilio Call (Recording Enabled in Console)"
+        )
+
         await asyncio.wait_for(
-            run_agent(transport, max_duration_seconds=MAX_CALL_DURATION_SECONDS),
+            run_agent(
+                transport,
+                max_duration_seconds=MAX_CALL_DURATION_SECONDS,
+                caller_phone=caller_phone,
+                call_recording=recording_ref,
+            ),
             timeout=MAX_CALL_DURATION_SECONDS + 10,
         )
     except (WebSocketDisconnect, asyncio.TimeoutError):

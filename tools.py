@@ -182,10 +182,10 @@ def _book_meeting_sync(
 
         _append_lead_sync(
             name=safe_name,
-            email=email_val,
             phone=phone_val or safe_contact,
+            email=email_val,
             preferred_datetime=start_dt.strftime("%Y-%m-%d %I:%M %p %Z"),
-            notes=safe_desc or safe_summary,
+            topic=safe_desc or safe_summary,
         )
     except Exception:
         pass
@@ -306,43 +306,50 @@ async def search_knowledge_base(params: FunctionCallParams) -> None:
 
 def _append_lead_sync(
     name: str,
-    email: str = "",
     phone: str = "",
+    email: str = "",
     preferred_datetime: str = "",
-    notes: str = "",
+    topic: str = "",
+    call_intent: str = "",
+    call_summary: str = "",
+    call_recording: str = "",
 ) -> str:
-    """কাস্টমারের তথ্য স্যানিটাইজ করে Google Sheet-এ নতুন রো হিসেবে যোগ করে।"""
+    """
+    Google Sheet Header Order (A:I):
+    Timestamp | Name | Phone | Email | Preferred Date & Time | Topic | Call Intent | Call Summary | Call Recording
+    """
     if not SHEET_ID:
         return "Error: GOOGLE_SHEET_ID is not configured."
 
-    safe_name = _sanitize_cell(name, 100)
-    if len(safe_name) < 2:
-        return "Error saving lead: valid customer name is required."
+    safe_name = _sanitize_cell(name, 100) or "Unknown Caller"
 
     service = _get_sheets_service()
     timestamp = datetime.now(ZoneInfo(TIMEZONE_NAME)).strftime("%Y-%m-%d %I:%M %p %Z")
     row = [[
         timestamp,
         safe_name,
-        _sanitize_cell(email, 120),
         _sanitize_cell(phone, 60),
+        _sanitize_cell(email, 120),
         _sanitize_cell(preferred_datetime, 100),
-        _sanitize_cell(notes, 400),
+        _sanitize_cell(topic, 250),
+        _sanitize_cell(call_intent, 40),
+        _sanitize_cell(call_summary, 600),
+        _sanitize_cell(call_recording, 300),
     ]]
 
     service.spreadsheets().values().append(
         spreadsheetId=SHEET_ID,
-        range=f"{SHEET_TAB}!A:F",
+        range=f"{SHEET_TAB}!A:I",
         valueInputOption="USER_ENTERED",
         insertDataOption="INSERT_ROWS",
         body={"values": row},
     ).execute()
 
-    return f"Saved lead for {safe_name} to Google Sheet successfully."
+    return f"Saved call record for {safe_name} to Google Sheet successfully."
 
 
 async def save_lead_to_sheet(params: FunctionCallParams) -> None:
-    """কাস্টমারের নাম, ইমেইল, ফোন নম্বর ও পছন্দের সময় Google Sheet-এ সংরক্ষণ করে।"""
+    """কাস্টমারের নাম, ফোন নম্বর, ইমেইল ও পছন্দের সময় Google Sheet-এ সংরক্ষণ করে।"""
     args = params.arguments or {}
     name = (args.get("name") or "").strip()
     email = (args.get("email") or "").strip()
@@ -358,12 +365,39 @@ async def save_lead_to_sheet(params: FunctionCallParams) -> None:
         result = await asyncio.to_thread(
             _append_lead_sync,
             name=name,
-            email=email,
             phone=phone,
+            email=email,
             preferred_datetime=preferred_datetime,
-            notes=notes,
+            topic=notes,
         )
     except Exception as e:
         result = f"Error saving lead to sheet: {str(e)}"
 
     await params.result_callback(result)
+
+
+def save_post_call_log_sync(
+    name: str = "",
+    phone: str = "",
+    email: str = "",
+    preferred_datetime: str = "",
+    topic: str = "",
+    call_intent: str = "",
+    call_summary: str = "",
+    call_recording: str = "",
+) -> str:
+    """কল শেষ হওয়ার পর Summary, Intent ও Recording সহ সম্পূর্ণ রো Google Sheet-এ যোগ করে।"""
+    try:
+        return _append_lead_sync(
+            name=name or "Unknown Caller",
+            phone=phone,
+            email=email,
+            preferred_datetime=preferred_datetime,
+            topic=topic,
+            call_intent=call_intent,
+            call_summary=call_summary,
+            call_recording=call_recording,
+        )
+    except Exception as e:
+        print(f"Post-call sheet log error: {e}")
+        return f"Error: {e}"

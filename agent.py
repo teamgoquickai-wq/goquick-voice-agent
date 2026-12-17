@@ -1,5 +1,7 @@
 import asyncio
+import json
 import os
+import urllib.request
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -24,6 +26,7 @@ from tools import (
     book_meeting,
     check_availability,
     save_lead_to_sheet,
+    save_post_call_log_sync,
     search_knowledge_base,
 )
 
@@ -167,8 +170,63 @@ def _build_tools_schema() -> ToolsSchema:
     )
 
 
+def _analyze_call_transcript_sync(messages: list, api_key: str, model: str) -> dict:
+    """কল শেষ হওয়ার পর Gemini REST API দিয়ে নিরাপদে Summary, Intent ও Topic বের করে।"""
+    lines = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role", "")
+        content = msg.get("content", "")
+        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+            speaker = "Caller" if role == "user" else "Maya"
+            lines.append(f"{speaker}: {content.strip()}")
+
+    if len(lines) < 2:
+        return {}
+
+    transcript = "\n".join(lines[-40:])
+    prompt = (
+        "Analyze this phone call transcript for a roofing company and return ONLY valid JSON "
+        "with these exact keys:\n"
+        '- "topic": short 2-5 word topic (e.g., "Roof leak inspection", "Pricing inquiry", "Spam/Wrong number")\n'
+        '- "intent": either "Positive" (interested in service/inspection/callback) or "Negative" (not interested, angry, spam, or wrong number)\n'
+        '- "summary": crisp 1-2 sentence summary of what the caller wanted and what happened.\n\n'
+        f"Transcript:\n{transcript}"
+    )
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+    }
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    raw_text = (
+        data.get("candidates", [{}])[0]
+        .get("content", {})
+        .get("parts", [{}])[0]
+        .get("text", "")
+        .strip()
+    )
+    if not raw_text:
+        return {}
+    return json.loads(raw_text)
+
+
 async def run_agent(
-    transport: BaseTransport, max_duration_seconds: int = 600
+    transport: BaseTransport,
+    max_duration_seconds: int = 600,
+    caller_phone: str = "",
+    call_recording: str = "",
 ) -> None:
     load_dotenv(override=True)
 
@@ -199,8 +257,15 @@ async def run_agent(
         system_instruction=_build_system_instruction(),
     )
 
-    # প্রতি কলে স্প্যাম প্রতিরোধে সেশন-ভিত্তিক কাউন্টার
+    # প্রতি কলে স্প্যাম প্রতিরোধে সেশন-ভিত্তিক কাউন্টার ও কলের সংগৃহীত লিড তথ্য
     session_counts = {"bookings": 0, "leads": 0}
+    captured_lead = {
+        "name": "",
+        "phone": caller_phone,
+        "email": "",
+        "preferred_datetime": "",
+        "topic": "",
+    }
 
     async def guarded_book_meeting(params: FunctionCallParams) -> None:
         if session_counts["bookings"] >= 2:
@@ -208,6 +273,13 @@ async def run_agent(
                 "Security limit: Maximum bookings per call reached. Please let the caller know a team member will review their request."
             )
             return
+        args = params.arguments or {}
+        if args.get("attendee_name"):
+            captured_lead["name"] = str(args.get("attendee_name")).strip()
+        if args.get("start_iso"):
+            captured_lead["preferred_datetime"] = str(args.get("start_iso")).strip()
+        if args.get("description") or args.get("summary"):
+            captured_lead["topic"] = str(args.get("description") or args.get("summary")).strip()
         session_counts["bookings"] += 1
         await book_meeting(params)
 
@@ -217,6 +289,17 @@ async def run_agent(
                 "Lead already recorded for this call."
             )
             return
+        args = params.arguments or {}
+        if args.get("name"):
+            captured_lead["name"] = str(args.get("name")).strip()
+        if args.get("phone"):
+            captured_lead["phone"] = str(args.get("phone")).strip()
+        if args.get("email"):
+            captured_lead["email"] = str(args.get("email")).strip()
+        if args.get("preferred_datetime"):
+            captured_lead["preferred_datetime"] = str(args.get("preferred_datetime")).strip()
+        if args.get("notes"):
+            captured_lead["topic"] = str(args.get("notes")).strip()
         session_counts["leads"] += 1
         await save_lead_to_sheet(params)
 
@@ -283,3 +366,31 @@ async def run_agent(
         await runner.run(task)
     finally:
         timeout_task.cancel()
+        # কল শেষ হওয়ার পর নিরাপদে Summary, Intent ও Recording Sheet-এ পাঠাবে
+        try:
+            messages_snapshot = list(context.get_messages())
+            if len(messages_snapshot) >= 2 and google_key:
+                analysis = await asyncio.to_thread(
+                    _analyze_call_transcript_sync,
+                    messages_snapshot,
+                    google_key,
+                    gemini_model,
+                )
+                if analysis:
+                    intent_val = str(analysis.get("intent", "")).strip() or "Neutral"
+                    summary_val = str(analysis.get("summary", "")).strip()
+                    topic_val = captured_lead["topic"] or str(analysis.get("topic", "")).strip()
+
+                    await asyncio.to_thread(
+                        save_post_call_log_sync,
+                        name=captured_lead["name"] or "Unknown Caller",
+                        phone=captured_lead["phone"],
+                        email=captured_lead["email"],
+                        preferred_datetime=captured_lead["preferred_datetime"],
+                        topic=topic_val,
+                        call_intent=intent_val,
+                        call_summary=summary_val,
+                        call_recording=call_recording or "N/A",
+                    )
+        except Exception as e:
+            print(f"Post-call logging skipped due to error: {e}")
