@@ -37,10 +37,15 @@ TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
 MAX_CALL_DURATION_SECONDS = int(os.getenv("MAX_CALL_DURATION_SECONDS", "600"))
 STRICT_TWILIO_VALIDATION = os.getenv("STRICT_TWILIO_VALIDATION", "true").lower() == "true"
 
-# In-memory rate limiter (প্রতি IP প্রতি মিনিটে সর্বোচ্চ ৫টি রিকোয়েস্ট)
+# In-memory rate limiter (প্রতি IP প্রতি মিনিটে সর্বোচ্চ ৫টি রিকোয়েস্ট)
 _ip_request_log: dict[str, list[float]] = defaultdict(list)
 RATE_LIMIT_MAX_CALLS = 5
 RATE_LIMIT_WINDOW_SECONDS = 60
+
+# Caller ID ভিত্তিক Anti-Spam (একই ফোন নম্বর থেকে ২৪ ঘণ্টায় সর্বোচ্চ ৫টি কল)
+_caller_id_log: dict[str, list[float]] = defaultdict(list)
+CALLER_MAX_CALLS_PER_DAY = int(os.getenv("CALLER_MAX_CALLS_PER_DAY", "5"))
+CALLER_WINDOW_SECONDS = 86400  # ২৪ ঘণ্টা
 
 
 def _is_rate_limited(client_ip: str) -> bool:
@@ -53,6 +58,21 @@ def _is_rate_limited(client_ip: str) -> bool:
         return True
     timestamps.append(now)
     _ip_request_log[client_ip] = timestamps
+    return False
+
+
+def _is_caller_spamming(caller_number: str) -> bool:
+    if not caller_number:
+        return False
+    now = time.time()
+    timestamps = [
+        t for t in _caller_id_log[caller_number] if now - t < CALLER_WINDOW_SECONDS
+    ]
+    if len(timestamps) >= CALLER_MAX_CALLS_PER_DAY:
+        _caller_id_log[caller_number] = timestamps
+        return True
+    timestamps.append(now)
+    _caller_id_log[caller_number] = timestamps
     return False
 
 
@@ -376,12 +396,13 @@ async def local_websocket_endpoint(websocket: WebSocket, token: str = Query(defa
 
 @app.post("/incoming-call")
 async def incoming_call(request: Request):
-    """Twilio Signature যাচাই করে ফোন কলকে WebSocket stream-এ কানেক্ট করে।"""
+    """Twilio Signature ও Caller ID Anti-Spam যাচাই করে ফোন কলকে WebSocket stream-এ কানেক্ট করে।"""
+    form_data = await request.form()
+    params = dict(form_data)
+
     if STRICT_TWILIO_VALIDATION and TWILIO_AUTH_TOKEN:
         validator = RequestValidator(TWILIO_AUTH_TOKEN)
         signature = request.headers.get("X-Twilio-Signature", "")
-        form_data = await request.form()
-        params = dict(form_data)
 
         proto = request.headers.get("x-forwarded-proto", "https")
         host = request.headers.get("x-forwarded-host") or request.headers.get("host", "")
@@ -389,6 +410,16 @@ async def incoming_call(request: Request):
 
         if not validator.validate(full_url, params, signature):
             raise HTTPException(status_code=403, detail="Invalid Twilio signature")
+
+    # Caller ID ভিত্তিক Anti-Spam চেক
+    caller_number = str(params.get("From", "")).strip()
+    if _is_caller_spamming(caller_number):
+        reject_twiml = """<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Say>We have received too many calls from this number today. Please try again tomorrow. Goodbye.</Say>
+    <Hangup />
+</Response>"""
+        return Response(content=reject_twiml, media_type="application/xml")
 
     host = (
         request.headers.get("x-forwarded-host")
