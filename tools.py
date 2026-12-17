@@ -109,7 +109,6 @@ def _book_meeting_sync(
     if not attendee_name.strip() or not attendee_contact.strip():
         return "Cannot book meeting: Caller's full name and contact (phone or email) are strictly required."
 
-    # কন্টাক্টে অন্তত ৭টি ডিজিট অথবা বৈধ ইমেইল আছে কি না যাচাই
     digits_count = len(re.findall(r"\d", attendee_contact))
     has_email = "@" in attendee_contact and "." in attendee_contact
     if digits_count < 7 and not has_email:
@@ -400,4 +399,46 @@ def save_post_call_log_sync(
         )
     except Exception as e:
         print(f"Post-call sheet log error: {e}")
+        return f"Error: {e}"
+
+
+def update_recording_url_by_call_sid_sync(call_sid: str, recording_url: str) -> str:
+    """Twilio CallSid খুঁজে Column I (Call Recording) ঘরে সরাসরি .mp3 রেকর্ডিং লিংক আপডেট করে।"""
+    if not SHEET_ID or not call_sid or not recording_url:
+        return "Skipped recording update: missing sheet ID, call_sid, or recording_url."
+
+    try:
+        service = _get_sheets_service()
+        res = (
+            service.spreadsheets()
+            .values()
+            .get(spreadsheetId=SHEET_ID, range=f"{SHEET_TAB}!I:I")
+            .execute()
+        )
+        rows = res.get("values", [])
+        target_row_idx = None
+
+        for idx in range(len(rows) - 1, -1, -1):
+            cell_val = rows[idx][0] if rows[idx] else ""
+            if call_sid in cell_val:
+                target_row_idx = idx + 1  # Google Sheets is 1-indexed
+                break
+
+        if not target_row_idx:
+            return f"No row found with CallSid {call_sid}."
+
+        clean_url = recording_url.strip()
+        if not clean_url.endswith(".mp3"):
+            clean_url = clean_url + ".mp3"
+
+        service.spreadsheets().values().update(
+            spreadsheetId=SHEET_ID,
+            range=f"{SHEET_TAB}!I{target_row_idx}",
+            valueInputOption="USER_ENTERED",
+            body={"values": [[clean_url]]},
+        ).execute()
+
+        return f"Updated row {target_row_idx} with recording URL."
+    except Exception as e:
+        print(f"Error updating recording URL: {e}")
         return f"Error: {e}"

@@ -1,9 +1,12 @@
 import asyncio
+import base64
 import json
 import os
 import secrets
 import time
 import traceback
+import urllib.parse
+import urllib.request
 from collections import defaultdict
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -27,12 +30,14 @@ from pipecat.transports.websocket.fastapi import (
 )
 
 from agent import run_agent
+from tools import update_recording_url_by_call_sid_sync
 
 load_dotenv()
 
 app = FastAPI(title="GoQuick AI Voice Receptionist", docs_url=None, redoc_url=None)
 
 TEST_ACCESS_TOKEN = os.getenv("TEST_ACCESS_TOKEN", "").strip()
+TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
 TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
 MAX_CALL_DURATION_SECONDS = int(os.getenv("MAX_CALL_DURATION_SECONDS", "600"))
 STRICT_TWILIO_VALIDATION = os.getenv("STRICT_TWILIO_VALIDATION", "true").lower() == "true"
@@ -80,6 +85,40 @@ def _verify_test_token(token: str) -> bool:
     if not TEST_ACCESS_TOKEN:
         return False
     return secrets.compare_digest(token or "", TEST_ACCESS_TOKEN)
+
+
+def _start_twilio_recording_sync(call_sid: str, callback_url: str) -> None:
+    """Twilio REST API দিয়ে কল চলাকালীন রেকর্ডিং চালু করে।"""
+    if not TWILIO_ACCOUNT_SID or not TWILIO_AUTH_TOKEN or not call_sid:
+        return
+    try:
+        url = (
+            f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}"
+            f"/Calls/{call_sid}/Recordings.json"
+        )
+        payload = urllib.parse.urlencode(
+            {
+                "RecordingStatusCallback": callback_url,
+                "RecordingStatusCallbackMethod": "POST",
+                "RecordingStatusCallbackEvent": "completed",
+            }
+        ).encode("utf-8")
+        auth_token = base64.b64encode(
+            f"{TWILIO_ACCOUNT_SID}:{TWILIO_AUTH_TOKEN}".encode("utf-8")
+        ).decode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Authorization": f"Basic {auth_token}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            print(f"Twilio recording started for {call_sid}: HTTP {resp.status}")
+    except Exception as e:
+        print(f"Failed to start Twilio recording for {call_sid}: {e}")
 
 
 def _create_fast_vad() -> SileroVADAnalyzer:
@@ -416,7 +455,6 @@ async def incoming_call(request: Request):
         if not validator.validate(full_url, params, signature):
             raise HTTPException(status_code=403, detail="Invalid Twilio signature")
 
-    # Caller ID ভিত্তিক Anti-Spam চেক
     caller_number = str(params.get("From", "")).strip()
     if _is_caller_spamming(caller_number):
         reject_twiml = """<?xml version="1.0" encoding="UTF-8"?>
@@ -426,22 +464,53 @@ async def incoming_call(request: Request):
 </Response>"""
         return Response(content=reject_twiml, media_type="application/xml")
 
+    proto = request.headers.get("x-forwarded-proto", "https")
     host = (
         request.headers.get("x-forwarded-host")
         or request.headers.get("host")
         or "localhost:8000"
     )
     wss_url = f"wss://{host}/ws"
+    callback_url = f"{proto}://{host}/recording-status"
 
     twiml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Connect>
         <Stream url="{wss_url}">
             <Parameter name="caller_phone" value="{caller_number}" />
+            <Parameter name="callback_url" value="{callback_url}" />
         </Stream>
     </Connect>
 </Response>"""
     return Response(content=twiml, media_type="application/xml")
+
+
+@app.post("/recording-status")
+async def recording_status(request: Request):
+    """Twilio রেকর্ডিং সম্পন্ন হলে Google Sheet-এর Call Recording ঘরে সরাসরি .mp3 লিংক বসায়।"""
+    form_data = await request.form()
+    params = dict(form_data)
+
+    if STRICT_TWILIO_VALIDATION and TWILIO_AUTH_TOKEN:
+        validator = RequestValidator(TWILIO_AUTH_TOKEN)
+        signature = request.headers.get("X-Twilio-Signature", "")
+        proto = request.headers.get("x-forwarded-proto", "https")
+        host = request.headers.get("x-forwarded-host") or request.headers.get("host", "")
+        full_url = f"{proto}://{host}{request.url.path}"
+        if not validator.validate(full_url, params, signature):
+            raise HTTPException(status_code=403, detail="Invalid Twilio signature")
+
+    call_sid = str(params.get("CallSid", "")).strip()
+    recording_url = str(params.get("RecordingUrl", "")).strip()
+    recording_status_val = str(params.get("RecordingStatus", "")).strip()
+
+    if call_sid and recording_url and recording_status_val == "completed":
+        result = await asyncio.to_thread(
+            update_recording_url_by_call_sid_sync, call_sid, recording_url
+        )
+        print(f"Recording callback result for {call_sid}: {result}")
+
+    return {"status": "ok"}
 
 
 @app.websocket("/ws")
@@ -453,6 +522,7 @@ async def websocket_endpoint(websocket: WebSocket):
     call_sid = None
     account_sid = None
     caller_phone = ""
+    callback_url = ""
     expected_account_sid = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
 
     try:
@@ -465,6 +535,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 account_sid = start_data.get("accountSid")
                 custom_params = start_data.get("customParameters") or {}
                 caller_phone = str(custom_params.get("caller_phone", "")).strip()
+                callback_url = str(custom_params.get("callback_url", "")).strip()
                 break
     except Exception:
         await websocket.close(code=1008, reason="Invalid Twilio stream handshake")
@@ -475,6 +546,12 @@ async def websocket_endpoint(websocket: WebSocket):
     ):
         await websocket.close(code=1008, reason="Unauthorized Twilio stream")
         return
+
+    # কল চলাকালীন ব্যাকগ্রাউন্ডে Twilio Recording চালু করা
+    if call_sid and callback_url:
+        asyncio.create_task(
+            asyncio.to_thread(_start_twilio_recording_sync, call_sid, callback_url)
+        )
 
     try:
         serializer = TwilioFrameSerializer(
@@ -497,7 +574,7 @@ async def websocket_endpoint(websocket: WebSocket):
         )
 
         recording_ref = (
-            f"Twilio CallSid: {call_sid}" if call_sid else "Twilio Call (Recording Enabled in Console)"
+            f"Twilio CallSid: {call_sid}" if call_sid else "Twilio Call (Recording Enabled)"
         )
 
         await asyncio.wait_for(
