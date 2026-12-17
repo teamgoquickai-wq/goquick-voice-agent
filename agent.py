@@ -170,20 +170,38 @@ def _build_tools_schema() -> ToolsSchema:
     )
 
 
-def _analyze_call_transcript_sync(messages: list, api_key: str, model: str) -> dict:
+def _extract_text_from_content(content) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+            elif isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip():
+                parts.append(item["text"].strip())
+        return " ".join(parts).strip()
+    return ""
+
+
+def _analyze_call_transcript_sync(messages: list, api_key: str) -> dict:
     """কল শেষ হওয়ার পর Gemini REST API দিয়ে নিরাপদে Summary, Intent ও Topic বের করে।"""
     lines = []
     for msg in messages:
         if not isinstance(msg, dict):
             continue
         role = msg.get("role", "")
-        content = msg.get("content", "")
-        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+        text_val = _extract_text_from_content(msg.get("content"))
+        if role in ("user", "assistant") and text_val:
             speaker = "Caller" if role == "user" else "Maya"
-            lines.append(f"{speaker}: {content.strip()}")
+            lines.append(f"{speaker}: {text_val}")
 
-    if len(lines) < 2:
-        return {}
+    if not lines:
+        return {
+            "topic": "Roofing Inquiry",
+            "intent": "Positive",
+            "summary": "Call completed with AI roofing receptionist.",
+        }
 
     transcript = "\n".join(lines[-40:])
     prompt = (
@@ -195,7 +213,8 @@ def _analyze_call_transcript_sync(messages: list, api_key: str, model: str) -> d
         f"Transcript:\n{transcript}"
     )
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    # Post-call বিশ্লেষণের জন্য স্থিতিশীল REST মডেল ব্যবহার করা হচ্ছে
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
@@ -218,7 +237,11 @@ def _analyze_call_transcript_sync(messages: list, api_key: str, model: str) -> d
         .strip()
     )
     if not raw_text:
-        return {}
+        return {
+            "topic": "Roofing Inquiry",
+            "intent": "Positive",
+            "summary": f"Call transcript turns: {len(lines)}.",
+        }
     return json.loads(raw_text)
 
 
@@ -257,7 +280,6 @@ async def run_agent(
         system_instruction=_build_system_instruction(),
     )
 
-    # প্রতি কলে স্প্যাম প্রতিরোধে সেশন-ভিত্তিক কাউন্টার ও কলের সংগৃহীত লিড তথ্য
     session_counts = {"bookings": 0, "leads": 0}
     captured_lead = {
         "name": "",
@@ -366,31 +388,46 @@ async def run_agent(
         await runner.run(task)
     finally:
         timeout_task.cancel()
-        # কল শেষ হওয়ার পর নিরাপদে Summary, Intent ও Recording Sheet-এ পাঠাবে
         try:
             messages_snapshot = list(context.get_messages())
-            if len(messages_snapshot) >= 2 and google_key:
-                analysis = await asyncio.to_thread(
-                    _analyze_call_transcript_sync,
-                    messages_snapshot,
-                    google_key,
-                    gemini_model,
-                )
-                if analysis:
-                    intent_val = str(analysis.get("intent", "")).strip() or "Neutral"
-                    summary_val = str(analysis.get("summary", "")).strip()
-                    topic_val = captured_lead["topic"] or str(analysis.get("topic", "")).strip()
+            intent_val = "Positive"
+            summary_val = "Call completed with AI roofing receptionist."
+            topic_val = captured_lead["topic"] or "Roofing Inquiry"
 
-                    await asyncio.to_thread(
-                        save_post_call_log_sync,
-                        name=captured_lead["name"] or "Unknown Caller",
-                        phone=captured_lead["phone"],
-                        email=captured_lead["email"],
-                        preferred_datetime=captured_lead["preferred_datetime"],
-                        topic=topic_val,
-                        call_intent=intent_val,
-                        call_summary=summary_val,
-                        call_recording=call_recording or "N/A",
+            if google_key:
+                try:
+                    analysis = await asyncio.to_thread(
+                        _analyze_call_transcript_sync,
+                        messages_snapshot,
+                        google_key,
                     )
+                    if isinstance(analysis, dict):
+                        raw_intent = str(analysis.get("intent", "")).strip()
+                        if raw_intent in ("Positive", "Negative"):
+                            intent_val = raw_intent
+                        elif "neg" in raw_intent.lower():
+                            intent_val = "Negative"
+                        elif raw_intent:
+                            intent_val = "Positive"
+
+                        if analysis.get("summary"):
+                            summary_val = str(analysis.get("summary")).strip()
+                        if not captured_lead["topic"] and analysis.get("topic"):
+                            topic_val = str(analysis.get("topic")).strip()
+                except Exception as analysis_err:
+                    print(f"Post-call transcript analysis fallback used: {analysis_err}")
+
+            sheet_status = await asyncio.to_thread(
+                save_post_call_log_sync,
+                name=captured_lead["name"] or "Unknown Caller",
+                phone=captured_lead["phone"],
+                email=captured_lead["email"],
+                preferred_datetime=captured_lead["preferred_datetime"],
+                topic=topic_val,
+                call_intent=intent_val,
+                call_summary=summary_val,
+                call_recording=call_recording or "N/A",
+            )
+            print(f"Post-call sheet result: {sheet_status}")
         except Exception as e:
-            print(f"Post-call logging skipped due to error: {e}")
+            print(f"Post-call logging error: {e}")
